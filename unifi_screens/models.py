@@ -31,6 +31,12 @@ class Enrollment(models.Model):
     class Meta:
         unique_together = (("console", "mac"),)
         ordering = ("name", "mac")
+        # One wall screen drives at most one enrollment, enforced by the database so two admins
+        # linking at once can't both win.
+        constraints = [
+            models.UniqueConstraint(fields=["wallscreen_id"], condition=~models.Q(wallscreen_id=""),
+                                    name="us_enr_one_link_per_wallscreen"),
+        ]
 
     def __str__(self):
         return self.name or self.mac

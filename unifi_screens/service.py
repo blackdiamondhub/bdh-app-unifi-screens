@@ -51,13 +51,18 @@ def kv_set(key, value):
 
 # ---- dependencies -------------------------------------------------------------
 
-def read_displays(fetch=None, screens_out=None):
+SCREENS_SDK = "this app's SDK drops the hub's wall screens (needs bdh-sdk 0.66): frozen checks are off"
+
+
+def read_displays(fetch=None, screens_out=None, info=None):
     """``(state, detail, heartbeats{ip: age_s}, ready_age_s)``.
 
     state: ok / unavailable (H unknown) / denied / unsupported (recovery disabled).
     Never falls back to the hub's open heartbeat endpoint. If ``screens_out`` is a dict, it is
     filled with the hub's wall screens and their newest signed render samples
-    (:func:`frozen.serialize`); an older hub or SDK sends none.
+    (:func:`frozen.serialize`); an older hub sends none. If ``info`` is a dict, ``info["screens"]``
+    says whether the reply carried a ``screens`` key at all: an SDK without the pass-through drops
+    it even when the hub sends screens, which must show, not read as "no wall screens".
     """
     from bdh_sdk import displays
     from bdh_sdk.rpc import BrokerError, PermissionDenied
@@ -80,6 +85,8 @@ def read_displays(fetch=None, screens_out=None):
     ready_age = (now - ready).total_seconds() if ready and now else None
     if screens_out is not None:
         screens_out.update(frozen.serialize(raw.get("screens")))
+    if info is not None:
+        info["screens"] = isinstance(raw, dict) and "screens" in raw
     return "ok", "", beats, ready_age
 
 
@@ -254,8 +261,12 @@ class Watchdog:
             return status
         status["enabled"] = True
 
-        h_state, h_detail, beats, ready_age = read_displays(self._displays, screens := {})
+        h_state, h_detail, beats, ready_age = read_displays(self._displays, screens := {}, info := {})
         status["displays"] = {"state": h_state, "detail": h_detail}
+        if h_state == "ok":
+            status["displays"]["screens"] = info.get("screens", False)
+            if not status["displays"]["screens"]:
+                status["displays"]["screens_detail"] = SCREENS_SDK
         if h_state == "ok":
             kv_set("screens", {"at": now, "screens": screens})
         if h_state in ("denied", "unsupported"):
@@ -314,14 +325,15 @@ class Watchdog:
     # ---- frozen screens ------------------------------------------------------------
 
     def _reread(self, wallscreen_id):
-        """The newest signed sample for one wall screen, read fresh from the hub (None if unknown)."""
-        def read():
-            fresh = {}
-            state, _, _, _ = read_displays(self._displays, fresh)
-            if state != "ok":
-                return None
-            return (fresh.get(wallscreen_id) or {}).get("render")
-        return read
+        """The newest signed sample for one wall screen, read fresh from the hub (None if unknown).
+
+        The executor passes the wall screen id it reserved for, so the re-read can't follow a relink.
+        """
+        fresh = {}
+        state, _, _, _ = read_displays(self._displays, fresh)
+        if state != "ok":
+            return None
+        return (fresh.get(wallscreen_id) or {}).get("render")
 
     def _run_frozen(self, now, nowdt, enrollments, screens, con_client, cdevs):
         """One frozen-screen step per enrollment linked to a hub wall screen."""
@@ -336,8 +348,8 @@ class Watchdog:
             out = None
             if act and not paused:
                 out = executor.execute_frozen(
-                    enr.pk, now=nowdt, connect=con_client, connect_devs=cdevs,
-                    reread=self._reread(enr.wallscreen_id),
+                    enr.pk, now=nowdt, connect=con_client, connect_devs=cdevs, reread=self._reread,
+                    wallscreen_id=enr.wallscreen_id, connect_id=enr.connect_id or "", clock=self.clock,
                     evidence={"sample": frozen.sample_key(render) if render else None})
                 code = out.code
                 st = frozen.after(st, code, now, dispatched=out.dispatched,
@@ -369,12 +381,11 @@ class Watchdog:
         if out.code in (frozen.WOULD_REBOOT, frozen.REBOOTING):
             stage = frozen.LIVE if out.code == frozen.REBOOTING else frozen.STAGE
             title, msg = frozen.frozen_alert(name, stage)
-            notify.raise_incident("frozen", f"{enr.mac}:{out.action_id}", title, msg, mac=enr.mac,
-                                  now=nowdt, prefix=False)
+            notify.raise_incident("frozen", f"{enr.mac}:{out.action_id}", title, msg, mac=enr.mac, now=nowdt)
         elif out.code == frozen.GAVE_UP:
             title, msg = frozen.gave_up_alert(name, out.used, frozen.STAGE if not executor.LIVE_RENDER_REBOOT
                                               else frozen.LIVE)
-            notify.raise_incident("frozen_gave_up", enr.mac, title, msg, mac=enr.mac, now=nowdt, prefix=False)
+            notify.raise_incident("frozen_gave_up", enr.mac, title, msg, mac=enr.mac, now=nowdt)
 
     def _run_engine(self, now, nowdt, enrollments, h_state, beats, ready_age, net, c_state, cdevs,
                     net_client, con_client):

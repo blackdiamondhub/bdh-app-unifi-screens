@@ -48,11 +48,10 @@ def _alert(inc):
         log.exception("unifi_screens: alert push failed")
 
 
-def raise_incident(kind, key, title, message="", mac="", now=None, prefix=True):
+def raise_incident(kind, key, title, message="", mac="", now=None):
     """Open (or bump) the incident ``(kind, key)``; notify on open and every RENOTIFY.
 
-    ``prefix`` False sends the title as is (frozen-screen alerts carry their own exact wording).
-    """
+    Every push title starts "Screens: ", frozen-screen alerts included."""
     now = now or timezone.now()
     inc = Incident.objects.filter(kind=kind, key=key, open=True).first()
     if inc is None:
@@ -64,7 +63,7 @@ def raise_incident(kind, key, title, message="", mac="", now=None, prefix=True):
         inc.message = message or inc.message
         inc.save(update_fields=["count", "last_at", "message"])
     if inc.notified_at is None or now - inc.notified_at >= RENOTIFY:
-        ok, err = send(f"Screens: {inc.title}" if prefix else inc.title, inc.message or inc.title)
+        ok, err = send(f"Screens: {inc.title}", inc.message or inc.title)
         inc.notified_at = now
         inc.notify_error = "" if ok else (err or "failed")[:300]
         inc.save(update_fields=["notified_at", "notify_error"])

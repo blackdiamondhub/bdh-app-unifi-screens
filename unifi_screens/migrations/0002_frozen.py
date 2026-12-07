@@ -32,6 +32,11 @@ class Migration(migrations.Migration):
             name="connect_id",
             field=models.CharField(blank=True, db_default="", default="", max_length=64),
         ),
+        migrations.AddConstraint(
+            model_name="enrollment",
+            constraint=models.UniqueConstraint(condition=~models.Q(wallscreen_id=""), fields=["wallscreen_id"],
+                                               name="us_enr_one_link_per_wallscreen"),
+        ),
         migrations.AddIndex(
             model_name="action",
             index=models.Index(fields=["cause", "created_at"], name="us_action_cause_at"),

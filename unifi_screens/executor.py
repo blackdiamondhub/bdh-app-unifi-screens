@@ -6,6 +6,7 @@ In 0.1.0b1 dispatch only records a dry-run decision: ``LIVE_ACTIONS_ALLOWED``
 is False and the executor refuses any live dispatch while it is.
 """
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import timedelta
 
@@ -17,12 +18,24 @@ LIVE_ACTIONS_ALLOWED = False
 LIVE_RENDER_REBOOT = False
 
 
-def live_allowed(step, cause):
-    """The one live gate, used here and by :mod:`.unifi` before any destructive call.
+# The only commands each step may send to a console. A client asked for anything else refuses.
+STEP_COMMANDS = {
+    engine.RESTORE: ("switch", "launch_app"),
+    engine.REBOOT: ("reboot",),
+    engine.POE: ("power-cycle",),
+}
+
+
+def live_allowed(step, cause, command=None):
+    """The one live gate: every dispatch path here and every destructive call in :mod:`.unifi`.
 
     Ladder steps (restore, reboot, PoE) stay dry run in every version. A frozen-screen reboot is
     live only when this version allows it (:data:`LIVE_RENDER_REBOOT`) and the step is a reboot.
+    ``command``, when given, is the console command about to be sent: it must be one
+    :data:`STEP_COMMANDS` lists for ``step``.
     """
+    if command is not None and command not in STEP_COMMANDS.get(step, ()):
+        return False
     if cause == Action.RENDER_FAULT:
         return bool(LIVE_RENDER_REBOOT) and step == engine.REBOOT
     if cause == Action.LADDER:
@@ -161,7 +174,7 @@ def _recheck(action, enrollment_id, step, now, network, connect):
 def execute(enrollment_id, step, *, origin, now, evidence=None, network=None, connect=None,
             live=None, _after_reserve=None):
     """Run one ladder ``step`` for an enrolled screen through the full contract."""
-    live = LIVE_ACTIONS_ALLOWED if live is None else live
+    live = live_allowed(step, Action.LADDER) if live is None else bool(live)
     mode = "live" if live else "dry_run"
     with _lock:
         enr = Enrollment.objects.filter(pk=enrollment_id).first()
@@ -177,7 +190,7 @@ def execute(enrollment_id, step, *, origin, now, evidence=None, network=None, co
             return _finish(action, status, why, now)
         if mode == "dry_run":
             return _finish(action, Action.DRY_RUN, f"would {engine.STEP_NAMES[step]}", now)
-        if not LIVE_ACTIONS_ALLOWED:
+        if not live_allowed(step, Action.LADDER):
             return _finish(action, Action.REFUSED, "live actions are disabled in this version", now)
         action.status = Action.DISPATCHING
         action.save(update_fields=["status"])
@@ -187,7 +200,7 @@ def execute(enrollment_id, step, *, origin, now, evidence=None, network=None, co
 def _dispatch_live(action, enr, step, now, network, connect):
     from .unifi import UnifiError
 
-    if not LIVE_ACTIONS_ALLOWED:
+    if not live_allowed(step, Action.LADDER):
         return _finish(action, Action.REFUSED, "live actions are disabled in this version", now)
     try:
         if step == engine.POE:
@@ -229,15 +242,32 @@ def _frozen_finish(action, status, reason, now, code, kind="", used=0, gave_up_u
     return out
 
 
+def _bound(enrollment_id, wallscreen_id, connect_id):
+    """The enrollment if it is still linked to ``wallscreen_id`` with Connect id ``connect_id``."""
+    enr = Enrollment.objects.filter(pk=enrollment_id).first()
+    if enr is None or not enr.wallscreen_id:
+        return None, "no longer linked to a wall screen"
+    if enr.wallscreen_id != wallscreen_id or (enr.connect_id or "") != connect_id:
+        return None, "relinked while queued"
+    return enr, ""
+
+
 def execute_frozen(enrollment_id, *, now, evidence=None, connect=None, connect_devs=None, reread=None,
-                   _after_reserve=None):
+                   wallscreen_id=None, connect_id=None, clock=time.time, _after_reserve=None):
     """Reboot (or, in this version, record a dry run of rebooting) a frozen screen.
 
     Order: reserve an :class:`Action` before any I/O; cap (3 per 24 h per screen); pause and
     enrollment; the Connect identity must match the enrollment and offer ``reboot``; re-read the
     newest signed sample for the bound wall screen (anything but a sample that still counts
     vetoes, and the reservation is cancelled, not counted); then dispatch only if
-    :func:`live_allowed`. ``reread()`` returns that sample (``frozen.serialize`` form) or None.
+    :func:`live_allowed`. ``reread(wallscreen_id)`` returns that sample (``frozen.serialize``
+    form) or None.
+
+    Binding: the reservation is for one wall screen and one Connect id (``wallscreen_id`` /
+    ``connect_id``, the link the caller's decision was made on; default the enrollment's now).
+    Both are checked after reserving and again after the re-read, right before dispatch: a relink
+    or a new Connect id cancels. Freshness is measured with ``clock()`` at the re-read and again
+    at dispatch, never with the tick's ``now``.
     """
     from . import frozen
     from .interlock import norm_mac
@@ -249,10 +279,12 @@ def execute_frozen(enrollment_id, *, now, evidence=None, connect=None, connect_d
         enr = Enrollment.objects.filter(pk=enrollment_id).first()
         if enr is None:
             return Outcome(Action.REFUSED, "not enrolled")
+        bound_ws = enr.wallscreen_id if wallscreen_id is None else wallscreen_id
+        bound_cid = (enr.connect_id or "") if connect_id is None else connect_id
         action = Action.objects.create(
-            enrollment=enr, mac=enr.mac, connect_id=enr.connect_id or "", step=engine.REBOOT,
+            enrollment=enr, mac=enr.mac, connect_id=bound_cid, step=engine.REBOOT,
             cause=Action.RENDER_FAULT, origin="auto", mode=mode, status=Action.RESERVED,
-            evidence={"wallscreen_id": enr.wallscreen_id, **(evidence or {})},
+            evidence={"wallscreen_id": bound_ws, **(evidence or {})},
             created_at=now, updated_at=now)
         if _after_reserve:
             _after_reserve(action)
@@ -266,9 +298,9 @@ def execute_frozen(enrollment_id, *, now, evidence=None, connect=None, connect_d
         action.refresh_from_db(fields=["status"])
         if action.status != Action.RESERVED:
             return _frozen_finish(action, Action.CANCELLED, "cancelled while queued", now, "")
-        enr = Enrollment.objects.filter(pk=enrollment_id).first()
-        if enr is None or not enr.wallscreen_id:
-            return _frozen_finish(action, Action.CANCELLED, "no longer linked to a wall screen", now, "")
+        enr, why = _bound(enrollment_id, bound_ws, bound_cid)
+        if enr is None:
+            return _frozen_finish(action, Action.CANCELLED, why, now, "")
         if enr.topology_hold:
             return _frozen_finish(action, Action.CANCELLED, "topology changed: needs re-approval", now, "")
         earlier = _in_window(enr, mode, now, action.pk)
@@ -280,11 +312,11 @@ def execute_frozen(enrollment_id, *, now, evidence=None, connect=None, connect_d
         if connect is None or connect_devs is None:
             return _frozen_finish(action, Action.FAILED, "Connect unavailable", now, frozen.FAILED,
                                   kind="unreachable")
-        if not enr.connect_id:
+        if not bound_cid:
             return _frozen_finish(action, Action.FAILED, "no Connect id enrolled", now, frozen.FAILED,
                                   kind="config")
         mac = norm_mac(enr.mac)
-        by_id = next((d for d in connect_devs if str(d.get("id")) == enr.connect_id), None)
+        by_id = next((d for d in connect_devs if str(d.get("id")) == bound_cid), None)
         by_mac = next((d for d in connect_devs if connect_mac(d) == mac), None)
         if by_id is None and by_mac is None:
             return _frozen_finish(action, Action.FAILED, "screen not in Connect", now, frozen.FAILED,
@@ -299,12 +331,24 @@ def execute_frozen(enrollment_id, *, now, evidence=None, connect=None, connect_d
 
         # Re-read: only a sample that still counts (fresh, on, in front, readable log, faults) lets it
         # through. Off, hidden, unknown, stale, missing, or a newer one with no faults vetoes.
-        latest = reread() if reread else None
-        kind = frozen.classify(latest, now.timestamp())
+        latest = reread(bound_ws) if reread else None
+        kind = frozen.classify(latest, clock())
         action.evidence["reread"] = kind
         if kind != frozen.COUNT:
             return _frozen_finish(action, Action.CANCELLED, f"veto: newest sample is {kind}", now,
                                   frozen.SCREEN_OFF if kind == frozen.OFF else "")
+
+        # Final checks, right before dispatch: the same link and Connect id as reserved, still
+        # queued, not paused, and the sample still fresh by the clock now (the re-read can be slow).
+        enr, why = _bound(enrollment_id, bound_ws, bound_cid)
+        if enr is None:
+            return _frozen_finish(action, Action.CANCELLED, why, now, "")
+        action.refresh_from_db(fields=["status"])
+        if action.status != Action.RESERVED or pause_state(now)[0]:
+            return _frozen_finish(action, Action.CANCELLED, "cancelled while queued", now, "")
+        if frozen.classify(latest, clock()) != frozen.COUNT:
+            action.evidence["expired_at_dispatch"] = True
+            return _frozen_finish(action, Action.CANCELLED, "veto: sample expired before dispatch", now, "")
 
         if mode == "dry_run":
             return _frozen_finish(action, Action.DRY_RUN, "would reboot (frozen)", now, frozen.WOULD_REBOOT,
@@ -315,7 +359,7 @@ def execute_frozen(enrollment_id, *, now, evidence=None, connect=None, connect_d
         action.status = Action.DISPATCHING
         action.save(update_fields=["status"])
         try:
-            connect.action(enr.connect_id, reboot_id, "reboot", step=engine.REBOOT,
+            connect.action(bound_cid, reboot_id, "reboot", step=engine.REBOOT,
                            cause=Action.RENDER_FAULT)
         except UnifiError as exc:
             if exc.kind == "unreachable":

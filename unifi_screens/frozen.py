@@ -45,11 +45,8 @@ STAGE = B1
 
 SETTING_NAME = "\u201cReboot frozen screens\u201d"
 
-# Shown under the screens list next to the hub's "Restart frozen screens" note (UX wording).
-SETTING_LAG = "A wall screen that can't reach the hub keeps its last setting for up to 2 minutes."
-
 DECISION_WORDS = {
-    ARMED: "Frozen: checking again before rebooting",
+    ARMED: "Frozen: checking it again",
     WOULD_REBOOT: {B1: "Would reboot (dry run)",
                    SETTING_OFF: f"Not rebooted: {SETTING_NAME} is off"},
     REBOOTING: "Rebooted (frozen)",
@@ -263,22 +260,28 @@ def after(state, code, now, *, dispatched=False, gave_up_until=None):
 def picture(render, state, now, bound=True, dispatching=False):
     """``(word, kind, detail_ts, detail_label)`` for the Screens page Picture column.
 
-    kind: "frozen" / "stall" (amber), "off", "unknown", "none", "ok".
-    Priority: Frozen > Not responding > Screen off > Unknown > Not reported > No faults.
+    kind: "frozen" / "stall" / "fault" (amber), "off", "unknown", "none", "ok".
+    Priority: Frozen > Not responding > Faults seen > Screen off > Unknown > Not reported >
+    No faults. "No faults" only ever means a HEALTHY sample (fresh, showing, readable log, zero
+    fault lines); a counting sample on a screen that isn't armed yet is "Faults seen".
     """
     st = dict(new_state(), **(state or {}))
     kind = classify(render, now) if bound else NONE
     if bound and (st["armed"] or dispatching):
-        return "Frozen", "frozen", st["since"] or (render or {}).get("observed_at"), "Frozen since"
+        return "Frozen", "frozen", st["since"] or (render or {}).get("observed_at"), "Since"
     if bound and not _showing(render, now):
         # Not responding comes from the stall watchdog, not the log: shown even when log_ok is false.
         stall = _int(render["data"].get("main_stall_s"))
         if stall is not None and stall >= STALL_S:
             return "Not responding", "stall", render["observed_at"] - stall, "Since"
+    if kind == COUNT:
+        return "Faults seen", "fault", st["since"] or render["observed_at"], "Since"
     if kind == OFF:
         return "Screen off", "off", render["received_at"], "Checked"
     if kind == UNKNOWN:
         return "Unknown", "unknown", render["received_at"], "Last report"
     if kind == NONE:
         return "Not reported", "none", None, ""
-    return "No faults", "ok", render["received_at"], "Checked"
+    if kind == HEALTHY:
+        return "No faults", "ok", render["received_at"], "Checked"
+    return "Unknown", "unknown", (render or {}).get("received_at"), "Last report"  # unreachable: every kind above

@@ -3,6 +3,7 @@ import time
 from datetime import datetime, timezone as dt_tz
 
 from bdh_sdk.auth import is_admin
+from django.db import IntegrityError, transaction
 from django.http import HttpResponseForbidden
 from django.shortcuts import redirect, render
 from django.utils import timezone
@@ -13,6 +14,7 @@ from .models import Action, Decision, Enrollment, Incident, Kv, Pin
 from .unifi import UnifiError, origin, pretty_fingerprint
 
 NOTE = "unifi_screens_note"
+TAKEN = "That wall screen was just linked to another screen. Reload the page and try again."
 PAUSES = {"1h": 3600, "4h": 4 * 3600, "resume_only": None}
 
 
@@ -74,11 +76,15 @@ def _post(request):
         why = _link_problem(wall, _wallscreens(), Enrollment.objects.exclude(console=console, mac=mac))
         if why:
             return "bad", why
-        Enrollment.objects.update_or_create(console=console, mac=mac, defaults={
-            "name": cand.get("name", "")[:100], "connect_id": cand.get("connect_id", ""),
-            "switch_mac": cand["switch_mac"], "switch_port": cand["switch_port"],
-            "ip": cand.get("ip", ""), "topology_hold": False, "state": engine.new_state(),
-            "wallscreen_id": wall, "frozen": frozen.new_state()})
+        try:
+            with transaction.atomic():
+                Enrollment.objects.update_or_create(console=console, mac=mac, defaults={
+                    "name": cand.get("name", "")[:100], "connect_id": cand.get("connect_id", ""),
+                    "switch_mac": cand["switch_mac"], "switch_port": cand["switch_port"],
+                    "ip": cand.get("ip", ""), "topology_hold": False, "state": engine.new_state(),
+                    "wallscreen_id": wall, "frozen": frozen.new_state()})
+        except IntegrityError:
+            return "bad", TAKEN
         worker.poke()
         return "ok", f"Enrolled {cand.get('name') or mac}."
     if act == "link":
@@ -93,7 +99,11 @@ def _post(request):
         if wall != enr.wallscreen_id:
             # A new link starts from nothing: no arming carried over from another screen.
             enr.wallscreen_id, enr.frozen = wall, frozen.new_state()
-            enr.save(update_fields=["wallscreen_id", "frozen"])
+            try:
+                with transaction.atomic():
+                    enr.save(update_fields=["wallscreen_id", "frozen"])
+            except IntegrityError:
+                return "bad", TAKEN
         if not wall:
             return "ok", f"{enr} is no longer linked to a wall screen."
         return "ok", f"{enr} is linked to {walls[wall] or 'the wall screen'}."
@@ -241,5 +251,4 @@ def settings_page(request):
         "notify_target": notify.notify_target(),
         "live": executor.LIVE_ACTIONS_ALLOWED,
         "wallscreens": sorted(_wallscreens().items(), key=lambda kv: (kv[1].lower(), kv[0])),
-        "setting_lag": frozen.SETTING_LAG,
     })

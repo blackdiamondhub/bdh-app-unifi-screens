@@ -5,8 +5,9 @@ certificate during the TLS handshake, so a mismatch fails before any request
 byte (API key, password, cookie) is sent. Redirects are never followed.
 
 The destructive calls (:meth:`NetworkClient.power_cycle`,
-:meth:`ConnectClient.action`) refuse unless ``executor.live_allowed`` says that step and cause
-may run live.
+:meth:`ConnectClient.action`) refuse, before any request (login included), unless
+``executor.live_allowed`` says that step, cause and exact command may run live. They are sent
+once: a 401 on a destructive call is never retried with a fresh login.
 """
 import hashlib
 import re
@@ -40,11 +41,11 @@ class LiveActionsDisabled(UnifiError):
         super().__init__("disabled", "live actions are disabled in this version")
 
 
-def _require_live(step, cause):
+def _require_live(step, cause, command):
     """The same gate as the executor (:func:`executor.live_allowed`): one function decides."""
     from . import executor
 
-    if not executor.live_allowed(step, cause):
+    if not executor.live_allowed(step, cause, command):
         raise LiveActionsDisabled()
 
 
@@ -154,7 +155,7 @@ class NetworkClient(_Client):
         self.site = site
         self.session.headers["X-API-KEY"] = api_key
 
-    def _legacy(self, method, path, json=None):
+    def _legacy(self, method, path, json=None):  # one request: never retried
         resp = self._request(method, f"/proxy/network/api/s/{self.site}/{path}", json=json)
         if resp.status_code in (401, 403):
             raise UnifiError("auth", f"Network refused the API key (HTTP {resp.status_code})")
@@ -180,7 +181,7 @@ class NetworkClient(_Client):
         from . import engine
         from .models import Action
 
-        _require_live(engine.POE, Action.LADDER)
+        _require_live(engine.POE, Action.LADDER, "power-cycle")
         return self._legacy("POST", "cmd/devmgr",
                             {"cmd": "power-cycle", "mac": switch_mac, "port_idx": port_idx})
 
@@ -217,14 +218,15 @@ class ConnectClient(_Client):
         self._take_csrf(resp)
         self._logged_in = True
 
-    def _call(self, method, path, json=None):
+    def _call(self, method, path, json=None, retry=True):
+        """``retry`` False (destructive calls): one request; a 401 is an error, not a re-login."""
         if not self._logged_in:
             self._login()
-        for attempt in range(2):
+        for attempt in range(2 if retry else 1):
             headers = {"X-Csrf-Token": self._csrf} if self._csrf else {}
             resp = self._request(method, path, headers=headers, json=json)
             self._take_csrf(resp)
-            if resp.status_code == 401 and attempt == 0:
+            if resp.status_code == 401 and retry and attempt == 0:
                 self._logged_in = False
                 self._login()
                 continue
@@ -245,10 +247,11 @@ class ConnectClient(_Client):
         return [r for r in rows if isinstance(r, dict)]
 
     def action(self, device_id, action_id, name, args=None, *, step, cause):
-        """One Connect device action. ``step``/``cause`` name what it is for the live gate."""
-        _require_live(step, cause)
+        """One Connect device action. ``step``/``cause`` name what it is for the live gate, which
+        also checks that ``name`` is a command that step may send. Never retried."""
+        _require_live(step, cause, name)
         data = self._call("PATCH", f"/proxy/connect/api/v2/devices/{quote(str(device_id), safe='')}/status",
-                          {"id": action_id, "name": name, "args": args or {}})
+                          {"id": action_id, "name": name, "args": args or {}}, retry=False)
         if not isinstance(data, dict) or data.get("data") != "OK":
             raise UnifiError("bad_response", "Connect did not confirm the action")
         return data
