@@ -1,12 +1,13 @@
 """The single settings page (admins only). No on-screen UI anywhere else, by design."""
 import time
+from datetime import datetime, timezone as dt_tz
 
 from bdh_sdk.auth import is_admin
 from django.http import HttpResponseForbidden
 from django.shortcuts import redirect, render
 from django.utils import timezone
 
-from . import engine, executor, notify, service, worker
+from . import engine, executor, frozen, notify, service, worker
 from .interlock import norm_mac
 from .models import Action, Decision, Enrollment, Incident, Kv, Pin
 from .unifi import UnifiError, origin, pretty_fingerprint
@@ -69,12 +70,33 @@ def _post(request):
         console = _console()
         if not console:
             return "bad", "Set the Network console URL first."
+        wall = request.POST.get("wallscreen_id", "")
+        why = _link_problem(wall, _wallscreens(), Enrollment.objects.exclude(console=console, mac=mac))
+        if why:
+            return "bad", why
         Enrollment.objects.update_or_create(console=console, mac=mac, defaults={
             "name": cand.get("name", "")[:100], "connect_id": cand.get("connect_id", ""),
             "switch_mac": cand["switch_mac"], "switch_port": cand["switch_port"],
-            "ip": cand.get("ip", ""), "topology_hold": False, "state": engine.new_state()})
+            "ip": cand.get("ip", ""), "topology_hold": False, "state": engine.new_state(),
+            "wallscreen_id": wall, "frozen": frozen.new_state()})
         worker.poke()
         return "ok", f"Enrolled {cand.get('name') or mac}."
+    if act == "link":
+        enr = Enrollment.objects.filter(pk=_int(request.POST.get("id"))).first()
+        if enr is None:
+            return "bad", "No such screen."
+        wall = request.POST.get("wallscreen_id", "")
+        walls = _wallscreens()
+        why = _link_problem(wall, walls, Enrollment.objects.exclude(pk=enr.pk))
+        if why:
+            return "bad", why
+        if wall != enr.wallscreen_id:
+            # A new link starts from nothing: no arming carried over from another screen.
+            enr.wallscreen_id, enr.frozen = wall, frozen.new_state()
+            enr.save(update_fields=["wallscreen_id", "frozen"])
+        if not wall:
+            return "ok", f"{enr} is no longer linked to a wall screen."
+        return "ok", f"{enr} is linked to {walls[wall] or 'the wall screen'}."
     if act in ("unenroll", "reapprove", "recover"):
         enr = Enrollment.objects.filter(pk=_int(request.POST.get("id"))).first()
         if enr is None:
@@ -149,12 +171,46 @@ def _pins():
     return out
 
 
+def _link_problem(wall, walls, others):
+    """Why ``wall`` can't be linked, or "". One wall screen drives at most one enrollment, so one
+    screen's faults can never reboot two devices."""
+    if not wall:
+        return ""
+    if wall not in walls:
+        return "That wall screen isn't on the hub any more."
+    other = others.filter(wallscreen_id=wall).first()
+    if other is not None:
+        return f"That wall screen is already linked to {other}. Unlink it there first."
+    return ""
+
+
+def _wallscreens():
+    """``{id: name}`` of the hub's wall screens, as the worker last read them."""
+    screens = (service.kv_get("screens", {}) or {}).get("screens") or {}
+    return {k: (v or {}).get("name") or "" for k, v in screens.items()}
+
+
+def _when(ts):
+    return datetime.fromtimestamp(ts, tz=dt_tz.utc) if isinstance(ts, (int, float)) else None
+
+
+def _picture(enr, screens, now_ts, dispatching):
+    bound = bool(enr.wallscreen_id)
+    render = (screens.get(enr.wallscreen_id) or {}).get("render") if bound else None
+    word, kind, ts, label = frozen.picture(render, enr.frozen, now_ts, bound=bound, dispatching=dispatching)
+    return {"word": word, "kind": kind, "at": _when(ts), "label": label}
+
+
 def _screens():
     now = timezone.now()
+    screens = (service.kv_get("screens", {}) or {}).get("screens") or {}
+    dispatching = set(Action.objects.filter(cause=Action.RENDER_FAULT, status=Action.DISPATCHING)
+                      .values_list("enrollment_id", flat=True))
     rows = []
     for enr in Enrollment.objects.all():
         st = enr.state or {}
         rows.append({
+            "picture": _picture(enr, screens, now.timestamp(), enr.pk in dispatching),
             "e": enr, "step": engine.STEP_NAMES.get(st.get("step") or 0, "-"),
             "state": "gave up" if st.get("gave_up") else ("bad" if st.get("bad_since") else
                                                          ("healthy" if st.get("healthy_since") else "watching")),
@@ -184,4 +240,6 @@ def settings_page(request):
         "actions": Action.objects.all()[:30],
         "notify_target": notify.notify_target(),
         "live": executor.LIVE_ACTIONS_ALLOWED,
+        "wallscreens": sorted(_wallscreens().items(), key=lambda kv: (kv[1].lower(), kv[0])),
+        "setting_lag": frozen.SETTING_LAG,
     })

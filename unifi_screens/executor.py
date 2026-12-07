@@ -13,6 +13,21 @@ from . import engine, interlock
 from .models import Action, Enrollment, Pause
 
 LIVE_ACTIONS_ALLOWED = False
+# Frozen-screen reboots (cause render_fault, step REBOOT). 0.2.0b1 is a hard dry run: False.
+LIVE_RENDER_REBOOT = False
+
+
+def live_allowed(step, cause):
+    """The one live gate, used here and by :mod:`.unifi` before any destructive call.
+
+    Ladder steps (restore, reboot, PoE) stay dry run in every version. A frozen-screen reboot is
+    live only when this version allows it (:data:`LIVE_RENDER_REBOOT`) and the step is a reboot.
+    """
+    if cause == Action.RENDER_FAULT:
+        return bool(LIVE_RENDER_REBOOT) and step == engine.REBOOT
+    if cause == Action.LADDER:
+        return bool(LIVE_ACTIONS_ALLOWED)
+    return False
 
 MAX_POE_PER_DAY = 6
 DAY = timedelta(hours=24)
@@ -28,6 +43,12 @@ class Outcome:
     reason: str = ""
     action_id: int = None
     evidence: dict = field(default_factory=dict)
+    # Frozen reboots: the frozen.py decision code ("" for a silent veto), the plain failure kind,
+    # and how many frozen reboots this screen has used in 24 h (for the gave-up text).
+    code: str = ""
+    kind: str = ""
+    used: int = 0
+    gave_up_until: object = None
 
     @property
     def dispatched(self):
@@ -180,3 +201,125 @@ def _dispatch_live(action, enr, step, now, network, connect):
             return _finish(action, Action.POSSIBLY_EXECUTED, f"timeout: {exc}", now)
         return _finish(action, Action.FAILED, str(exc), now)
     return _finish(action, Action.DONE, f"did {engine.STEP_NAMES[step]}", now)
+
+
+# ---- frozen screens (cause render_fault) -------------------------------------------
+
+def frozen_used(mac, connect_id, mode, now, exclude=None):
+    """``(count, oldest created_at)`` of frozen reboots in the last 24 h for this screen.
+
+    Keyed by the screen MAC or its Connect id, not the enrollment, so the cap survives a restart,
+    unenrolling and enrolling again. Dry-run rows count toward a separate dry-run cap (``mode``).
+    """
+    from django.db.models import Q
+
+    who = Q(mac=mac)
+    if connect_id:
+        who |= Q(connect_id=connect_id)
+    rows = (Action.objects.filter(who, cause=Action.RENDER_FAULT, mode=mode, status__in=COUNTED,
+                                  created_at__gt=now - DAY)
+            .exclude(pk=exclude).order_by("created_at").values_list("created_at", flat=True))
+    rows = list(rows)
+    return len(rows), (rows[0] if rows else None)
+
+
+def _frozen_finish(action, status, reason, now, code, kind="", used=0, gave_up_until=None, **ev):
+    out = _finish(action, status, reason, now, **ev)
+    out.code, out.kind, out.used, out.gave_up_until = code, kind, used, gave_up_until
+    return out
+
+
+def execute_frozen(enrollment_id, *, now, evidence=None, connect=None, connect_devs=None, reread=None,
+                   _after_reserve=None):
+    """Reboot (or, in this version, record a dry run of rebooting) a frozen screen.
+
+    Order: reserve an :class:`Action` before any I/O; cap (3 per 24 h per screen); pause and
+    enrollment; the Connect identity must match the enrollment and offer ``reboot``; re-read the
+    newest signed sample for the bound wall screen (anything but a sample that still counts
+    vetoes, and the reservation is cancelled, not counted); then dispatch only if
+    :func:`live_allowed`. ``reread()`` returns that sample (``frozen.serialize`` form) or None.
+    """
+    from . import frozen
+    from .interlock import norm_mac
+    from .unifi import UnifiError, connect_action_id, connect_mac
+
+    live = live_allowed(engine.REBOOT, Action.RENDER_FAULT)
+    mode = "live" if live else "dry_run"
+    with _lock:
+        enr = Enrollment.objects.filter(pk=enrollment_id).first()
+        if enr is None:
+            return Outcome(Action.REFUSED, "not enrolled")
+        action = Action.objects.create(
+            enrollment=enr, mac=enr.mac, connect_id=enr.connect_id or "", step=engine.REBOOT,
+            cause=Action.RENDER_FAULT, origin="auto", mode=mode, status=Action.RESERVED,
+            evidence={"wallscreen_id": enr.wallscreen_id, **(evidence or {})},
+            created_at=now, updated_at=now)
+        if _after_reserve:
+            _after_reserve(action)
+
+        used, first = frozen_used(enr.mac, enr.connect_id, mode, now, exclude=action.pk)
+        if used >= frozen.CAP:
+            return _frozen_finish(action, Action.REFUSED, f"cap: {used} frozen reboots in 24 h", now,
+                                  frozen.GAVE_UP, used=used, gave_up_until=first + DAY, used_24h=used)
+        if pause_state(now)[0]:
+            return _frozen_finish(action, Action.CANCELLED, "paused", now, "")
+        action.refresh_from_db(fields=["status"])
+        if action.status != Action.RESERVED:
+            return _frozen_finish(action, Action.CANCELLED, "cancelled while queued", now, "")
+        enr = Enrollment.objects.filter(pk=enrollment_id).first()
+        if enr is None or not enr.wallscreen_id:
+            return _frozen_finish(action, Action.CANCELLED, "no longer linked to a wall screen", now, "")
+        if enr.topology_hold:
+            return _frozen_finish(action, Action.CANCELLED, "topology changed: needs re-approval", now, "")
+        earlier = _in_window(enr, mode, now, action.pk)
+        if earlier is not None:
+            return _frozen_finish(action, Action.CANCELLED,
+                                  f"action #{earlier.pk} is still in its observe window", now, "")
+
+        # Connect identity: the device with the enrolled id must be the enrolled MAC.
+        if connect is None or connect_devs is None:
+            return _frozen_finish(action, Action.FAILED, "Connect unavailable", now, frozen.FAILED,
+                                  kind="unreachable")
+        if not enr.connect_id:
+            return _frozen_finish(action, Action.FAILED, "no Connect id enrolled", now, frozen.FAILED,
+                                  kind="config")
+        mac = norm_mac(enr.mac)
+        by_id = next((d for d in connect_devs if str(d.get("id")) == enr.connect_id), None)
+        by_mac = next((d for d in connect_devs if connect_mac(d) == mac), None)
+        if by_id is None and by_mac is None:
+            return _frozen_finish(action, Action.FAILED, "screen not in Connect", now, frozen.FAILED,
+                                  kind="not_found")
+        if by_id is None or by_mac is None or by_id is not by_mac:
+            return _frozen_finish(action, Action.REFUSED, "Connect id and MAC disagree", now, frozen.IDENTITY,
+                                  connect={"id_found": by_id is not None, "mac_found": by_mac is not None})
+        reboot_id = connect_action_id(by_id, "reboot")
+        if not reboot_id:
+            return _frozen_finish(action, Action.REFUSED, "Connect lists no reboot action", now,
+                                  frozen.NO_REBOOT)
+
+        # Re-read: only a sample that still counts (fresh, on, in front, readable log, faults) lets it
+        # through. Off, hidden, unknown, stale, missing, or a newer one with no faults vetoes.
+        latest = reread() if reread else None
+        kind = frozen.classify(latest, now.timestamp())
+        action.evidence["reread"] = kind
+        if kind != frozen.COUNT:
+            return _frozen_finish(action, Action.CANCELLED, f"veto: newest sample is {kind}", now,
+                                  frozen.SCREEN_OFF if kind == frozen.OFF else "")
+
+        if mode == "dry_run":
+            return _frozen_finish(action, Action.DRY_RUN, "would reboot (frozen)", now, frozen.WOULD_REBOOT,
+                                  used=used + 1)
+        if not live_allowed(engine.REBOOT, Action.RENDER_FAULT):
+            return _frozen_finish(action, Action.REFUSED, "live actions are disabled in this version", now,
+                                  frozen.WOULD_REBOOT)
+        action.status = Action.DISPATCHING
+        action.save(update_fields=["status"])
+        try:
+            connect.action(enr.connect_id, reboot_id, "reboot", step=engine.REBOOT,
+                           cause=Action.RENDER_FAULT)
+        except UnifiError as exc:
+            if exc.kind == "unreachable":
+                return _frozen_finish(action, Action.POSSIBLY_EXECUTED, f"timeout: {exc}", now,
+                                      frozen.FAILED, kind=exc.kind, used=used + 1)
+            return _frozen_finish(action, Action.FAILED, str(exc), now, frozen.FAILED, kind=exc.kind)
+        return _frozen_finish(action, Action.DONE, "rebooted (frozen)", now, frozen.REBOOTING, used=used + 1)

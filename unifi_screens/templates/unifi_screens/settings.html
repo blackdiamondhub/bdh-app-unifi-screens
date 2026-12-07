@@ -9,12 +9,36 @@
     .us-tbl th { color: var(--mut); font-weight: 500; }
     .us-wrap { overflow-x: auto; padding: 0 10px 10px; }
     .us-fp { font-family: monospace; font-size: 12px; word-break: break-all; }
-    .us-ev { color: var(--mut); font-size: 12px; font-family: monospace; word-break: break-all; }
+    .us-ev { color: var(--mut); font-size: 12px; font-family: monospace; overflow-wrap: anywhere; }
     .us-act { display: flex; gap: 8px; flex-wrap: wrap; }
     .us-act form { margin: 0; }
     .us-bad { color: #f0b54a; }
     .us-banner { border: 1px solid #f0b54a; color: #f0d08a; border-radius: 10px; padding: 12px 18px; margin-bottom: 14px; }
     .us-card h3 { padding: 14px 22px 4px; margin: 0; }
+    .us-pic { white-space: nowrap; }
+    .us-sub { color: var(--mut); font-size: 12px; overflow-wrap: normal; word-break: normal; }
+    .us-pic-frozen, .us-pic-stall { color: #f0b54a; font-weight: 600; }
+    .us-pic-off, .us-pic-unknown, .us-pic-none { color: var(--mut); }
+    .us-link { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 0; }
+    .us-link select { min-height: 48px; max-width: 100%; }
+    .us-enr tr.us-btnrow td { border-bottom: 1px solid var(--line); padding-top: 0; }
+    .us-enr tr.us-main td { border-bottom: 0; }
+    .us-lag { padding: 0 22px 14px; }
+    /* Narrow: Screen, State and Picture only; the buttons get their own full-width 48 px line.
+       Keyed to the card's width, not the viewport: next to the settings menu (above 760 px) the
+       card is narrower than the full table until about 1080 px. */
+    .us-enr-wrap { container-type: inline-size; container-name: usenr; }
+    @container usenr (max-width: 719px) {
+        .us-enr tr { display: flex; flex-wrap: wrap; }
+        .us-enr th, .us-enr td { flex: 1 1 0; min-width: 0; }
+        .us-enr .us-x { display: none; }
+        .us-enr td.us-btns { flex: 1 1 100%; }
+        .us-enr td.us-btns .us-act { flex-direction: column; }
+        .us-enr td.us-btns form { width: 100%; }
+        .us-enr td.us-btns .hst-btn, .us-enr td.us-btns select { width: 100%; min-height: 48px; }
+        .us-enr td.us-btns .us-link { flex-direction: column; align-items: stretch; }
+        .us-enr .us-pic { white-space: normal; }
+    }
 </style>
 
 <div class="hst-head">
@@ -72,19 +96,29 @@
 
 <div class="hst-card us-card">
     <h3>Enrolled screens</h3>
-    <div class="us-wrap"><table class="us-tbl">
-        <tr><th>Screen</th><th>Switch port</th><th>State</th><th>H / L / Connect</th><th>Step</th><th>Last decision</th><th>Dry runs</th><th></th></tr>
+    <div class="us-wrap us-enr-wrap"><table class="us-tbl us-enr">
+        <tr><th>Screen</th><th class="us-x">Switch port</th><th>State</th><th>Picture</th><th class="us-x">H / L / Connect</th><th class="us-x">Step</th><th class="us-x">Last decision</th><th class="us-x">Dry runs</th></tr>
         {% for s in screens %}
-        <tr>
+        <tr class="us-main">
             <td>{{ s.e }}<div class="us-ev">{{ s.e.mac }}{% if s.e.ip %} · {{ s.e.ip }}{% endif %}</div></td>
-            <td>{{ s.e.switch_mac }} #{{ s.e.switch_port }}
+            <td class="us-x">{{ s.e.switch_mac }} #{{ s.e.switch_port }}
                 {% if s.e.topology_hold %}<div class="us-bad">Moved to {{ s.e.observed_switch_mac }} #{{ s.e.observed_switch_port }}: held</div>{% endif %}</td>
             <td>{{ s.state }}</td>
-            <td>{{ s.e.last_h|default:"-" }} / {{ s.e.last_l|default:"-" }} / {{ s.e.last_connect|default:"-" }}</td>
-            <td>{{ s.step }}</td>
-            <td>{{ s.e.last_decision|default:"-" }}{% if s.e.last_decision_at %}<div class="us-ev">{{ s.e.last_decision_at }}</div>{% endif %}</td>
-            <td>{{ s.dry_runs }}<div class="us-ev">{{ s.dry_poe_24h }} PoE in 24 h</div></td>
-            <td><div class="us-act">
+            <td class="us-pic" data-picture="{{ s.picture.kind }}"><span class="us-pic-{{ s.picture.kind }}">{{ s.picture.word }}</span>{% if s.picture.at %}<div class="us-sub">{{ s.picture.label }} {{ s.picture.at|date:"g:i A" }}</div>{% elif not s.e.wallscreen_id %}<div class="us-sub">Not linked to a wall screen</div>{% endif %}</td>
+            <td class="us-x">{{ s.e.last_h|default:"-" }} / {{ s.e.last_l|default:"-" }} / {{ s.e.last_connect|default:"-" }}</td>
+            <td class="us-x">{{ s.step }}</td>
+            <td class="us-x">{{ s.e.last_decision|default:"-" }}{% if s.e.last_decision_at %}<div class="us-ev">{{ s.e.last_decision_at }}</div>{% endif %}</td>
+            <td class="us-x">{{ s.dry_runs }}<div class="us-sub">{{ s.dry_poe_24h }} PoE in 24 h</div></td>
+        </tr>
+        <tr class="us-btnrow">
+            <td class="us-btns" colspan="8"><div class="us-act">
+                <form method="post" class="us-link">{% csrf_token %}<input type="hidden" name="id" value="{{ s.e.pk }}">
+                    <label class="visually-hidden" for="us-wall-{{ s.e.pk }}">Wall screen for {{ s.e }}</label>
+                    <select id="us-wall-{{ s.e.pk }}" name="wallscreen_id" class="hst-in">
+                        <option value=""{% if not s.e.wallscreen_id %} selected{% endif %}>Not linked</option>
+                        {% for wid, wname in wallscreens %}<option value="{{ wid }}"{% if wid == s.e.wallscreen_id %} selected{% endif %}>{{ wname|default:wid }}</option>{% endfor %}
+                    </select>
+                    <button class="hst-btn ghost" name="action" value="link">Link</button></form>
                 <form method="post">{% csrf_token %}<input type="hidden" name="id" value="{{ s.e.pk }}"><button class="hst-btn ghost" name="action" value="recover">Recover now</button></form>
                 {% if s.e.topology_hold %}<form method="post">{% csrf_token %}<input type="hidden" name="id" value="{{ s.e.pk }}"><button class="hst-btn" name="action" value="reapprove" data-bdh-confirm="Approve the new switch port?" data-bdh-confirm-ok="Re-approve" data-bdh-confirm-danger="0">Re-approve</button></form>{% endif %}
                 <form method="post">{% csrf_token %}<input type="hidden" name="id" value="{{ s.e.pk }}"><button class="hst-btn ghost" name="action" value="unenroll" data-bdh-confirm="Stop watching this screen?" data-bdh-confirm-ok="Unenroll">Unenroll</button></form>
@@ -94,6 +128,7 @@
         <tr><td colspan="8"><span class="hst-none">No screens enrolled. Enroll one from the list below.</span></td></tr>
         {% endfor %}
     </table></div>
+    <div class="us-lag"><small class="us-sub">Picture comes from the wall screen each row is linked to. {{ setting_lag }}</small></div>
 </div>
 
 <div class="hst-card us-card">
@@ -107,7 +142,10 @@
             <td>{% if c.switch_mac %}{{ c.switch_mac }} #{{ c.switch_port }}{% else %}-{% endif %}</td>
             <td>{{ c.connect_id|default:"not found" }}</td>
             <td>{% if c.problem %}<span class="us-bad">{{ c.problem }}</span>{% else %}
-                <form method="post">{% csrf_token %}<input type="hidden" name="mac" value="{{ c.mac }}"><button class="hst-btn" name="action" value="enroll">Enroll</button></form>{% endif %}</td>
+                <form method="post" class="us-link">{% csrf_token %}<input type="hidden" name="mac" value="{{ c.mac }}">
+                    {% if wallscreens %}<label class="visually-hidden" for="us-enw-{{ forloop.counter }}">Wall screen</label>
+                    <select id="us-enw-{{ forloop.counter }}" name="wallscreen_id" class="hst-in"><option value="">Not linked</option>{% for wid, wname in wallscreens %}<option value="{{ wid }}">{{ wname|default:wid }}</option>{% endfor %}</select>{% endif %}
+                    <button class="hst-btn" name="action" value="enroll">Enroll</button></form>{% endif %}</td>
         </tr>
         {% empty %}
         <tr><td colspan="5"><span class="hst-none">Nothing found yet. Screens show up here once they send hub heartbeats and the Network console is reachable.</span></td></tr>

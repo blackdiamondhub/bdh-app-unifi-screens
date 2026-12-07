@@ -5,7 +5,8 @@ certificate during the TLS handshake, so a mismatch fails before any request
 byte (API key, password, cookie) is sent. Redirects are never followed.
 
 The destructive calls (:meth:`NetworkClient.power_cycle`,
-:meth:`ConnectClient.action`) refuse unless ``executor.LIVE_ACTIONS_ALLOWED``.
+:meth:`ConnectClient.action`) refuse unless ``executor.live_allowed`` says that step and cause
+may run live.
 """
 import hashlib
 import re
@@ -39,10 +40,11 @@ class LiveActionsDisabled(UnifiError):
         super().__init__("disabled", "live actions are disabled in this version")
 
 
-def _require_live():
+def _require_live(step, cause):
+    """The same gate as the executor (:func:`executor.live_allowed`): one function decides."""
     from . import executor
 
-    if not executor.LIVE_ACTIONS_ALLOWED:
+    if not executor.live_allowed(step, cause):
         raise LiveActionsDisabled()
 
 
@@ -175,7 +177,10 @@ class NetworkClient(_Client):
         return self._legacy("GET", "stat/device")
 
     def power_cycle(self, switch_mac, port_idx):
-        _require_live()
+        from . import engine
+        from .models import Action
+
+        _require_live(engine.POE, Action.LADDER)
         return self._legacy("POST", "cmd/devmgr",
                             {"cmd": "power-cycle", "mac": switch_mac, "port_idx": port_idx})
 
@@ -239,8 +244,9 @@ class ConnectClient(_Client):
             raise UnifiError("bad_response", "Connect returned no device list")
         return [r for r in rows if isinstance(r, dict)]
 
-    def action(self, device_id, action_id, name, args=None):
-        _require_live()
+    def action(self, device_id, action_id, name, args=None, *, step, cause):
+        """One Connect device action. ``step``/``cause`` name what it is for the live gate."""
+        _require_live(step, cause)
         data = self._call("PATCH", f"/proxy/connect/api/v2/devices/{quote(str(device_id), safe='')}/status",
                           {"id": action_id, "name": name, "args": args or {}})
         if not isinstance(data, dict) or data.get("data") != "OK":
@@ -254,6 +260,16 @@ def connect_mac(dev):
 
 def connect_ip(dev):
     return dev.get("ip") or dev.get("ipAddress") or ""
+
+
+def connect_action_id(dev, name):
+    """The id of the action ``name`` in a Connect device's ``type.supportedActions``, or ""."""
+    t = dev.get("type") if isinstance(dev, dict) else None
+    acts = t.get("supportedActions") if isinstance(t, dict) else None
+    for a in acts if isinstance(acts, list) else ():
+        if isinstance(a, dict) and a.get("name") == name and isinstance(a.get("id"), str) and a["id"]:
+            return a["id"]
+    return ""
 
 
 def connect_online(dev):

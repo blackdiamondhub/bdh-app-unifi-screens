@@ -10,3 +10,5 @@ jobs:
     uses: blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0
     with:
       app_id: unifi_screens
+      # Hub main needs 0.65 betas; move to the release with displays.status() screens.
+      sdk_ref: v0.65.0b4

@@ -22,6 +22,11 @@ class Enrollment(models.Model):
     last_decision = models.CharField(max_length=300, blank=True)
     last_decision_at = models.DateTimeField(null=True, blank=True)
     enrolled_at = models.DateTimeField(auto_now_add=True)
+    # The hub wall screen (``displays.status()["screens"][].id``) whose signed render samples may
+    # trigger a frozen-screen reboot. Picked by the admin; never joined by IP. "" = not linked.
+    wallscreen_id = models.CharField(max_length=64, blank=True, default="", db_default="")
+    # frozen.py state for that screen.
+    frozen = models.JSONField(default=dict, db_default={})
 
     class Meta:
         unique_together = (("console", "mac"),)
@@ -44,9 +49,17 @@ class Action(models.Model):
     POSSIBLY_EXECUTED = "possibly_executed"
     FAILED = "failed"
 
+    # Why: the heartbeat ladder, or a frozen screen (signed render faults).
+    LADDER = "ladder"
+    RENDER_FAULT = "render_fault"
+
     enrollment = models.ForeignKey(Enrollment, null=True, blank=True, on_delete=models.SET_NULL)
     mac = models.CharField(max_length=17)
     step = models.IntegerField()
+    cause = models.CharField(max_length=20, default=LADDER, db_default=LADDER)
+    # The Connect device id at reservation: frozen-reboot caps count by MAC or by this, so they
+    # survive restarts, unenrolling and enrolling again.
+    connect_id = models.CharField(max_length=64, blank=True, default="", db_default="")
     origin = models.CharField(max_length=10)  # auto / manual
     mode = models.CharField(max_length=10)  # dry_run / live
     status = models.CharField(max_length=20, default=RESERVED)
@@ -57,6 +70,7 @@ class Action(models.Model):
 
     class Meta:
         ordering = ("-created_at", "-id")
+        indexes = [models.Index(fields=("cause", "created_at"), name="us_action_cause_at")]
 
 
 class Decision(models.Model):
